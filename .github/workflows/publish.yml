@@ -1,0 +1,56 @@
+name: Publish Beach
+
+on:
+  push:
+    branches: ['inbox/*']
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    if: github.repository == 'genanalucy/beach-releases' && github.event.created && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      IPA: Beach-unsigned.ipa
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Verify and publish the package
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=$(jq -er .tag_name release.json)
+          [[ "$tag" =~ ^v[0-9][0-9a-zA-Z.+-]*$ ]]
+          digest=$(jq -er .digest release.json)
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          cat package/part-* > "$IPA"
+          printf '%s  %s\n' "${digest#sha256:}" "$IPA" | sha256sum --check
+          unzip -tq "$IPA"
+
+          endpoint="repos/$GITHUB_REPOSITORY/releases/tags/$tag"
+          if ! gh api "$endpoint" > "$RUNNER_TEMP/public.json" 2>"$RUNNER_TEMP/error"; then
+            grep -q 'HTTP 404' "$RUNNER_TEMP/error" || { cat "$RUNNER_TEMP/error"; exit 1; }
+            jq -j .body release.json > "$RUNNER_TEMP/notes.md"
+            # Tag the distribution repo's main branch, never the temporary package commit.
+            gh release create "$tag" "$IPA" --target main \
+              --title="$(jq -r .name release.json)" --notes-file "$RUNNER_TEMP/notes.md" \
+              --prerelease="$(jq -r .prerelease release.json)"
+            gh api "$endpoint" > "$RUNNER_TEMP/public.json"
+          fi
+
+          # A retry may confirm an existing release, but must never replace a published IPA.
+          jq -e --arg ipa "$IPA" --arg digest "$digest" '
+            .draft == false and any(.assets[]; .name == $ipa and .digest == $digest)
+          ' "$RUNNER_TEMP/public.json" || { echo "::error::Published package mismatch for $tag"; exit 1; }
+
+      - name: Remove the temporary branch
+        if: always()
+        shell: bash
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^inbox/[0-9]+-[0-9]+$ ]]
+          gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$GITHUB_REF_NAME"
